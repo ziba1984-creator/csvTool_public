@@ -1,0 +1,168 @@
+//! ファイルの読み込み・保存と、それに伴う文書の入れ替え。
+//!
+//! 読み込みは別スレッドで行い、結果は [`CsvApp::poll_load`] が毎フレーム確認する。
+//! 保存は UI スレッドで同期的に行う。
+
+use super::CsvApp;
+use super::dialogs::{Dialog, PendingAction};
+use crate::csv_io;
+use crate::data;
+use crate::document::Document;
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::mpsc::channel;
+
+impl CsvApp {
+    /// `path` の読み込みを別スレッドで開始する。完了すると再描画が要求される。
+    pub(super) fn start_load(&mut self, path: PathBuf) {
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(csv_io::load(&p));
+            ctx.request_repaint();
+        });
+        self.status = format!("読み込み中: {}", path.display());
+        self.loading = Some((path, rx));
+    }
+
+    /// 読み込みが終わっていれば結果を処理する。
+    /// 未保存の確認は読み込み完了時に行うため、読み込み中に加えた編集も確認の対象になる。
+    pub(super) fn poll_load(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some((path, rx)) = &self.loading else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        let path = path.clone();
+        self.loading = None;
+        match result {
+            Ok(l) => {
+                let doc = Box::new(Document::from_loaded(path, l));
+                self.commit_editing();
+                if self.is_dirty() {
+                    self.dialog = Some(Dialog::Unsaved(PendingAction::Replace(doc)));
+                } else {
+                    self.install(*doc);
+                }
+            }
+            Err(e) => {
+                self.status = e.clone();
+                self.dialog = Some(Dialog::Message { title: "読み込みエラー".into(), body: e });
+            }
+        }
+    }
+
+    /// 文書を現在の文書として設定し、表示状態（絞り込み・選択・キャッシュ等）を初期化する。
+    /// グラフの Y 軸には最初の数値列を自動で選ぶ。
+    fn install(&mut self, doc: Document) {
+        self.status = format!("読み込みました: {}", doc.display_name());
+        if doc.lossy {
+            self.dialog = Some(Dialog::Message {
+                title: "文字コードの警告".into(),
+                body: format!(
+                    "このファイルには {} として不正なバイト列が含まれていたため、一部を置換文字（�）で表示しています。\n保存すると元のバイト列は失われます。",
+                    doc.encoding.label()
+                ),
+            });
+        }
+        self.plot.x_col = None;
+        self.plot.y_cols = (0..doc.table.col_count())
+            .find(|&c| data::column_is_numeric(&doc.table, c))
+            .into_iter()
+            .collect();
+        self.doc = Some(doc);
+        self.sort = None;
+        self.filter.clear();
+        self.selected_row = None;
+        self.editing = None;
+        self.view_cache = None;
+        self.plot_cache = None;
+    }
+
+    /// 未保存確認の後に保留していた操作（別ファイルへの切り替え、終了）を実行する。
+    pub(super) fn perform(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::Replace(doc) => self.install(*doc),
+            PendingAction::Close => {
+                self.allow_close = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// 「開く」ダイアログを表示し、選ばれたファイルの読み込みを開始する。
+    pub(super) fn open_dialog(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.commit_editing();
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("CSV / TSV", &["csv", "tsv", "txt"])
+            .add_filter("すべて", &["*"])
+            .pick_file()
+        {
+            self.start_load(p);
+        }
+    }
+
+    /// ウィンドウにドロップされたファイルがあれば読み込みを開始する（ダイアログ表示中は無視）。
+    pub(super) fn handle_dropped_files(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let dropped = self.ctx.input(|i| {
+            i.raw.dropped_files.iter().find_map(|f| Some(f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()))
+        });
+        if let Some(path) = dropped {
+            self.start_load(path);
+        }
+    }
+
+    /// 保存を要求する。`save_as` が true か保存先が未定なら保存先を尋ねる。
+    /// 不正バイトを置換した文書を元ファイルへ上書きする場合は、先に確認ダイアログを出す。
+    /// `then` は保存に成功した場合だけ実行する。
+    pub(super) fn request_save(&mut self, save_as: bool, then: Option<PendingAction>) {
+        self.commit_editing();
+        let Some(doc) = &self.doc else { return };
+        let target = match (&doc.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => match rfd::FileDialog::new()
+                .add_filter("CSV", &["csv", "tsv", "txt"])
+                .set_file_name(doc.display_name())
+                .save_file()
+            {
+                Some(p) => p,
+                None => {
+                    self.status = "保存をキャンセルしました".into();
+                    return;
+                }
+            },
+        };
+        if doc.lossy && doc.path.as_ref() == Some(&target) {
+            self.dialog = Some(Dialog::LossyOverwrite { target, then });
+            return;
+        }
+        self.save_to(target, then);
+    }
+
+    /// 確認なしで `target` に保存する。成功したら保存済みとして記録し、`then` を実行する。
+    /// 失敗したらエラーダイアログを出し、`then` は実行しない。
+    pub(super) fn save_to(&mut self, target: PathBuf, then: Option<PendingAction>) {
+        let Some(doc) = &mut self.doc else { return };
+        match csv_io::save(&target, &doc.table, doc.delimiter, doc.encoding, doc.line_ending) {
+            Ok(()) => {
+                self.status = format!("保存しました: {}", target.display());
+                doc.path = Some(target);
+                doc.mark_saved();
+                if let Some(a) = then {
+                    self.perform(a);
+                }
+            }
+            Err(e) => {
+                self.status = e.clone();
+                self.dialog = Some(Dialog::Message { title: "保存エラー".into(), body: e });
+            }
+        }
+    }
+}
