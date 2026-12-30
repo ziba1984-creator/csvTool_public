@@ -60,11 +60,15 @@ impl CsvApp {
         self.selected_row = doc.push(Edit::InsertRow { at, row });
     }
 
-    /// 選択行を削除する。
+    /// 選択行を削除する。絞り込みで非表示になっている行は削除しない。
     pub(super) fn delete_row(&mut self) {
         self.commit_editing();
+        let Some(at) = self.visible_selected_row() else {
+            self.selected_row = None;
+            return;
+        };
+        self.selected_row = None;
         let Some(doc) = &mut self.doc else { return };
-        let Some(at) = self.selected_row.take() else { return };
         if at < doc.table.rows.len() {
             let row = doc.table.rows[at].clone();
             self.selected_row = doc.push(Edit::DeleteRow { at, row });

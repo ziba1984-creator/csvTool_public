@@ -9,7 +9,7 @@ use crate::csv_io;
 use crate::data;
 use crate::document::Document;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
 impl CsvApp {
@@ -148,15 +148,27 @@ impl CsvApp {
 
     /// 確認なしで `target` に保存する。成功したら保存済みとして記録し、`then` を実行する。
     /// 失敗したらエラーダイアログを出し、`then` は実行しない。
+    ///
+    /// 保存前に読み込んだ同じファイルの内容（`then` の切り替え先や、読み込み中の結果）は
+    /// 保存によって古くなるため破棄し、保存した内容を表示し続ける。
     pub(super) fn save_to(&mut self, target: PathBuf, then: Option<PendingAction>) {
         let Some(doc) = &mut self.doc else { return };
         match csv_io::save(&target, &doc.table, doc.delimiter, doc.encoding, doc.line_ending) {
             Ok(()) => {
                 self.status = format!("保存しました: {}", target.display());
-                doc.path = Some(target);
                 doc.mark_saved();
-                if let Some(a) = then {
-                    self.perform(a);
+                if self.loading.as_ref().is_some_and(|(p, _)| same_file(p, &target)) {
+                    self.loading = None;
+                }
+                let stale = matches!(&then, Some(PendingAction::Replace(new))
+                    if new.path.as_deref().is_some_and(|p| same_file(p, &target)));
+                if let Some(doc) = &mut self.doc {
+                    doc.path = Some(target);
+                }
+                match then {
+                    Some(_) if stale => {}
+                    Some(a) => self.perform(a),
+                    None => {}
                 }
             }
             Err(e) => {
@@ -164,5 +176,14 @@ impl CsvApp {
                 self.dialog = Some(Dialog::Message { title: "保存エラー".into(), body: e });
             }
         }
+    }
+}
+
+/// 2つのパスが同じファイルを指すか判定する。Windows の大文字小文字や `..` などの表記の違いを
+/// 吸収するため正規化して比べ、正規化できない場合はそのまま比べる。
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }

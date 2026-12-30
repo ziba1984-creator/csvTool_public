@@ -8,7 +8,8 @@ impl CsvApp {
     /// ショートカットキーを処理する。ダイアログ表示中は何もしない。
     ///
     /// - Ctrl+O: 開く ／ Ctrl+S: 上書き保存（常に有効）
-    /// - Ctrl+Z / Ctrl+Y: 元に戻す／やり直し（セル編集中は入力欄に任せるため無効）
+    /// - Ctrl+Z / Ctrl+Y: 元に戻す／やり直し（セル編集中やフィルタ欄など、文字入力欄に
+    ///   フォーカスがある間は入力欄自身の元に戻すに任せるため無効）
     /// - F2 / Enter: 選択セルの編集開始（入力欄にフォーカスがないときだけ）
     pub(super) fn handle_shortcuts(&mut self) {
         if self.dialog.is_some() {
@@ -21,7 +22,7 @@ impl CsvApp {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
             )
         });
-        let (undo, redo) = if self.editing.is_some() {
+        let (undo, redo) = if self.editing.is_some() || ctx.text_edit_focused() {
             (false, false)
         } else {
             ctx.input_mut(|i| {

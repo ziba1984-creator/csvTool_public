@@ -33,7 +33,8 @@ impl CsvApp {
             if ui.button("＋ 行追加").clicked() {
                 self.add_row();
             }
-            if ui.add_enabled(self.selected_row.is_some(), egui::Button::new("－ 行削除")).clicked() {
+            let can_delete = self.visible_selected_row().is_some();
+            if ui.add_enabled(can_delete, egui::Button::new("－ 行削除")).clicked() {
                 self.delete_row();
             }
             ui.separator();

@@ -21,6 +21,7 @@ pub(super) struct ViewCache {
 impl CsvApp {
     /// 現在の絞り込み・並べ替え条件に合わせて `view_cache` を最新にする。
     /// 条件が前回と同じなら何もしない。
+    /// 作り直したときは、選択行が表示から外れていれば選択を解除する（見えない行を誤って削除しないため）。
     pub(super) fn ensure_view(&mut self) {
         let Some(doc) = &self.doc else { return };
         let key = (doc.generation, self.filter.clone(), self.sort);
@@ -31,7 +32,17 @@ impl CsvApp {
         if let Some((col, asc)) = self.sort {
             data::sort_rows(&doc.table, &mut rows, col, asc);
         }
+        if self.selected_row.is_some_and(|r| !rows.contains(&r)) {
+            self.selected_row = None;
+        }
         self.view_cache = Some(ViewCache { key, rows });
+    }
+
+    /// 選択行があり、かつ現在の表示（絞り込み後）に含まれていれば、その行番号を返す。
+    pub(super) fn visible_selected_row(&mut self) -> Option<usize> {
+        self.ensure_view();
+        let r = self.selected_row?;
+        self.view_cache.as_ref().is_some_and(|v| v.rows.contains(&r)).then_some(r)
     }
 
     /// 表を描画する。

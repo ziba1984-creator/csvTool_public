@@ -41,17 +41,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// 同じフォルダーの一時ファイルに `write` で書き込み、ディスクへ確実に書き出してから
 /// `path` へ名前を変えて置き換える。失敗した場合は一時ファイルを削除し、元のファイルはそのまま残る。
+/// 一時ファイル自体を作れなかった場合（同名ファイルがある等）は、他人のファイルを消さないよう削除しない。
 fn write_atomic_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let tmp = temp_path_for(path)?;
+    write_atomic_to(path, &temp_path_for(path)?, write)
+}
+
+/// [`write_atomic_with`] の本体。一時ファイルのパスを外から指定できるようにしてテストしやすくしている。
+fn write_atomic_to(path: &Path, tmp: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(tmp, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     }
     result
 }
@@ -106,6 +111,19 @@ mod tests {
         write_atomic(&path, b"new").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn colliding_temp_file_is_not_deleted() {
+        let dir = temp_dir("collide");
+        let path = dir.join("data.csv");
+        let tmp = dir.join("taken.tmp");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(&tmp, b"someone else's").unwrap();
+        assert!(write_atomic_to(&path, &tmp, |f| f.write_all(b"new")).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
