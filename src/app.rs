@@ -43,6 +43,10 @@ pub struct CsvApp {
     doc: Option<Document>,
     /// 読み込み中のファイルと、結果を受け取るチャネル。
     loading: Option<(PathBuf, Receiver<Result<csv_io::Loaded, String>>)>,
+    /// true なら読み込み完了時に未保存確認をせず置き換える（確認ダイアログで「保存しない」を選んだ後の再読み込み）。
+    load_discards_changes: bool,
+    /// 直近に読み込みに失敗したファイル。区切り文字を指定して読み込み直すときの対象にする。
+    failed_path: Option<PathBuf>,
     /// 表示中のモーダルダイアログ。表示中は他の操作を受け付けない。
     dialog: Option<Dialog>,
     /// true なら次の「閉じる」要求で確認せずに終了する。
@@ -76,6 +80,8 @@ impl CsvApp {
             ctx: cc.egui_ctx.clone(),
             doc: None,
             loading: None,
+            load_discards_changes: false,
+            failed_path: None,
             dialog: None,
             allow_close: false,
             status: "ファイルを開くか、ウィンドウにドロップしてください".into(),

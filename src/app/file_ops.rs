@@ -13,17 +13,47 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
 impl CsvApp {
-    /// `path` の読み込みを別スレッドで開始する。完了すると再描画が要求される。
+    /// `path` の読み込みを別スレッドで開始する（区切り文字は自動判定）。完了すると再描画が要求される。
     pub(super) fn start_load(&mut self, path: PathBuf) {
+        self.start_load_with(path, None, false);
+    }
+
+    /// `path` の読み込みを別スレッドで開始する。`delimiter` が `Some` なら区切り文字をそれに固定する。
+    /// `discard_changes` が true なら、完了時に未保存確認をせず現在の文書を置き換える。
+    pub(super) fn start_load_with(&mut self, path: PathBuf, delimiter: Option<u8>, discard_changes: bool) {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         let p = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(csv_io::load(&p));
+            let _ = tx.send(csv_io::load(&p, delimiter));
             ctx.request_repaint();
         });
         self.status = format!("読み込み中: {}", path.display());
         self.loading = Some((path, rx));
+        self.load_discards_changes = discard_changes;
+    }
+
+    /// 区切り文字を読み直しの対象にできるファイル（開いている文書、なければ直近に読み込みに失敗したファイル）。
+    pub(super) fn reload_target(&self) -> Option<&PathBuf> {
+        match &self.doc {
+            Some(d) => d.path.as_ref(),
+            None => self.failed_path.as_ref(),
+        }
+    }
+
+    /// 区切り文字を `delimiter`（`None` は自動判定）にして、[`Self::reload_target`] を読み込み直す。
+    /// 未保存の変更があれば先に確認し、保存した場合は保存後の内容を読み込み直す。
+    pub(super) fn reload_with_delimiter(&mut self, delimiter: Option<u8>) {
+        if self.dialog.is_some() || self.loading.is_some() {
+            return;
+        }
+        self.commit_editing();
+        let Some(path) = self.reload_target().cloned() else { return };
+        if self.is_dirty() {
+            self.dialog = Some(Dialog::Unsaved(PendingAction::Reload { path, delimiter }));
+        } else {
+            self.start_load_with(path, delimiter, false);
+        }
     }
 
     /// 読み込みが終わっていれば結果を処理する。
@@ -36,11 +66,12 @@ impl CsvApp {
         let Ok(result) = rx.try_recv() else { return };
         let path = path.clone();
         self.loading = None;
+        let discard = std::mem::take(&mut self.load_discards_changes);
         match result {
             Ok(l) => {
                 let doc = Box::new(Document::from_loaded(path, l));
                 self.commit_editing();
-                if self.is_dirty() {
+                if self.is_dirty() && !discard {
                     self.dialog = Some(Dialog::Unsaved(PendingAction::Replace(doc)));
                 } else {
                     self.install(*doc);
@@ -48,7 +79,13 @@ impl CsvApp {
             }
             Err(e) => {
                 self.status = e.clone();
-                self.dialog = Some(Dialog::Message { title: "読み込みエラー".into(), body: e });
+                let body = if e.starts_with("読み込み失敗") {
+                    e
+                } else {
+                    format!("{e}\n\nツールバーの「読込区切り」で区切り文字を指定して読み込み直せます。")
+                };
+                self.failed_path = Some(path);
+                self.dialog = Some(Dialog::Message { title: "読み込みエラー".into(), body });
             }
         }
     }
@@ -72,6 +109,7 @@ impl CsvApp {
             .into_iter()
             .collect();
         self.doc = Some(doc);
+        self.failed_path = None;
         self.sort = None;
         self.filter.clear();
         self.selected_row = None;
@@ -84,6 +122,7 @@ impl CsvApp {
     pub(super) fn perform(&mut self, action: PendingAction) {
         match action {
             PendingAction::Replace(doc) => self.install(*doc),
+            PendingAction::Reload { path, delimiter } => self.start_load_with(path, delimiter, false),
             PendingAction::Close => {
                 self.allow_close = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);

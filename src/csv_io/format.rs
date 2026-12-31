@@ -37,13 +37,18 @@ pub(super) fn detect_line_ending(text: &str) -> LineEnding {
     }
 }
 
-/// 区切り文字を推定する。候補（カンマ・タブ・セミコロン・パイプ）ごとに先頭部分を試しに解析し、
+/// 自動判定の候補であり、画面で手動指定できる区切り文字（カンマ・タブ・セミコロン・パイプ）。
+pub const DELIMITERS: [u8; 4] = *b",\t;|";
+
+/// 区切り文字を推定する。候補（[`DELIMITERS`]）ごとに先頭部分を試しに解析し、
 /// 列数が2以上で最もそろっている候補を選ぶ。どれも当てはまらなければカンマ。
 ///
-/// 順位付けは (引用符の混入がない, 同じ列数の行の数, その列数) の大きい順。
-/// フィールドに `"` が混ざるのは、引用符で囲まれたフィールドを誤って分割した兆候なので順位を下げる。
+/// 順位付けは (同じ列数の行の数, 引用符の混入がない, その列数) の大きい順。
+/// フィールドに `"` が混ざるのは引用符で囲まれたフィールドを誤って分割した兆候だが、
+/// 正しくエスケープされた `""` でも起こるため、列数のそろい方より優先はしない（同点時の判定にだけ使う）。
+/// 判定を誤る入力に備えて、画面から区切り文字を手動指定して読み込み直せる。
 pub(super) fn detect_delimiter(text: &str) -> u8 {
-    const CANDIDATES: [u8; 4] = *b",\t;|";
+    const CANDIDATES: [u8; 4] = DELIMITERS;
     // 判定に使う先頭部分のバイト数と最大レコード数。
     const SAMPLE_BYTES: usize = 64 * 1024;
     const SAMPLE_RECORDS: usize = 50;
@@ -58,7 +63,7 @@ pub(super) fn detect_delimiter(text: &str) -> u8 {
         (text, false)
     };
 
-    let mut best: Option<(u8, (bool, usize, usize))> = None;
+    let mut best: Option<(u8, (usize, bool, usize))> = None;
     for &d in &CANDIDATES {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(d)
@@ -92,7 +97,7 @@ pub(super) fn detect_delimiter(text: &str) -> u8 {
             continue;
         }
         let clean = !records.iter().any(|&(_, stray)| stray);
-        let key = (clean, consistent, mode);
+        let key = (consistent, clean, mode);
         if best.is_none_or(|(_, k)| key > k) {
             best = Some((d, key));
         }
@@ -119,5 +124,14 @@ mod tests {
 
         let multiline = "a;b\n\"x\ny,z\";2\n\"p\nq,r\";3\n";
         assert_eq!(detect_delimiter(multiline), b';');
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_override_column_consistency() {
+        let text = "ID,Description\n1,\"Monitor 24\"\";Black;LCD\"\n2,\"Monitor 27\"\";White;LCD\"\n";
+        assert_eq!(detect_delimiter(text), b',');
+        let t = parse(text, b',').unwrap();
+        assert_eq!(t.col_count(), 2);
+        assert_eq!(t.rows[0][1], "Monitor 24\";Black;LCD");
     }
 }

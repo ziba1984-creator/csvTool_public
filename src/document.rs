@@ -41,7 +41,10 @@ pub struct Document {
     pub table: Table,
     /// 保存時に使う文字コード（画面で変更できる）。
     pub encoding: TextEncoding,
+    /// 読み込み・保存に使う区切り文字。
     pub delimiter: u8,
+    /// 区切り文字を手動指定して読み込んだか（表示用）。
+    pub delimiter_manual: bool,
     pub line_ending: LineEnding,
     /// 読み込み時に不正なバイト列を置換文字へ変換したか。保存すると false に戻る。
     pub lossy: bool,
@@ -66,6 +69,7 @@ impl Document {
             encoding: l.encoding,
             saved_encoding: l.encoding,
             delimiter: l.delimiter,
+            delimiter_manual: l.delimiter_manual,
             line_ending: l.line_ending,
             lossy: l.lossy,
             undo: VecDeque::new(),
@@ -190,6 +194,7 @@ mod tests {
             table,
             encoding: TextEncoding::Utf8,
             delimiter: b',',
+            delimiter_manual: false,
             line_ending: LineEnding::Crlf,
             lossy: false,
         };

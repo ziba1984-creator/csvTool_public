@@ -15,11 +15,12 @@ impl CsvApp {
             }
             if let Some(d) = &self.doc {
                 ui.label(format!(
-                    "{} 行 × {} 列 / {} / 区切り {} / 改行 {}",
+                    "{} 行 × {} 列 / {} / 区切り {}（{}） / 改行 {}",
                     d.table.rows.len(),
                     d.table.col_count(),
                     d.encoding.label(),
                     csv_io::delimiter_label(d.delimiter),
+                    if d.delimiter_manual { "指定" } else { "自動判定" },
                     d.line_ending.label()
                 ));
                 ui.separator();

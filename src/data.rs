@@ -117,30 +117,53 @@ pub fn column_is_numeric(t: &Table, col: usize) -> bool {
 
 /// 点数が `max_points` を超える場合に間引く。点列を区間に分け、各区間の最小値と最大値の点を
 /// 元の順序で残すため、突出した値（スパイク）が間引きで消えない。
+/// 本体は [`decimate_stream`]。配列から呼べるようにしたテスト用の入口。
+#[cfg(test)]
 pub fn decimate_min_max(points: Vec<PlotPoint>, max_points: usize) -> Vec<PlotPoint> {
     if points.len() <= max_points || max_points < 2 {
         return points;
     }
+    let len = points.len();
+    decimate_stream(points.into_iter(), len, max_points)
+}
+
+/// [`decimate_min_max`] と同じ結果を、点列を配列に溜めずに1点ずつ処理して求める。
+/// `len` は `points` が返す点の総数（区間の幅を決めるため事前に必要）。`len > max_points >= 2` が前提。
+///
+/// 各区間では最小値・最大値の点（同じ値なら先に現れた点）だけを覚えておき、
+/// 区間の終わりで元の順序どおりに出力する。最小と最大が同じ点なら1点だけ出す。
+fn decimate_stream(points: impl Iterator<Item = PlotPoint>, len: usize, max_points: usize) -> Vec<PlotPoint> {
     let buckets = max_points / 2;
-    let size = points.len().div_ceil(buckets);
+    let size = len.div_ceil(buckets);
     let mut out = Vec::with_capacity(buckets * 2);
-    for chunk in points.chunks(size) {
-        let (mut lo, mut hi) = (0, 0);
-        for (i, p) in chunk.iter().enumerate() {
-            if p.y < chunk[lo].y {
-                lo = i;
-            }
-            if p.y > chunk[hi].y {
-                hi = i;
+    // 区間内の (最小点の位置, 最小点, 最大点の位置, 最大点)
+    let mut acc: Option<(usize, PlotPoint, usize, PlotPoint)> = None;
+    let flush = |out: &mut Vec<PlotPoint>, acc: Option<(usize, PlotPoint, usize, PlotPoint)>| {
+        if let Some((li, lo, hi_i, hi)) = acc {
+            match li.cmp(&hi_i) {
+                Ordering::Equal => out.push(lo),
+                Ordering::Less => out.extend([lo, hi]),
+                Ordering::Greater => out.extend([hi, lo]),
             }
         }
-        if lo == hi {
-            out.push(chunk[lo]);
-        } else {
-            out.push(chunk[lo.min(hi)]);
-            out.push(chunk[lo.max(hi)]);
+    };
+    for (i, p) in points.enumerate() {
+        let j = i % size;
+        if j == 0 {
+            flush(&mut out, acc.take());
+            acc = Some((0, p, 0, p));
+            continue;
+        }
+        if let Some(a) = acc.as_mut() {
+            if p.y < a.1.y {
+                (a.0, a.1) = (j, p);
+            }
+            if p.y > a.3.y {
+                (a.2, a.3) = (j, p);
+            }
         }
     }
+    flush(&mut out, acc);
     out
 }
 
@@ -148,7 +171,10 @@ pub fn decimate_min_max(points: Vec<PlotPoint>, max_points: usize) -> Vec<PlotPo
 ///
 /// - `rows`: 使う行とその順序。`None` ならファイルの全行をファイルの順序で使う
 /// - `x_col`: X 軸の列。`None` なら `rows` の中での 1 始まりの位置を X とする
-/// - `max_points`: 1系列あたりの最大点数（超えたら [`decimate_min_max`] で間引く）
+/// - `max_points`: 1系列あたりの最大点数（超えたら最小・最大を残す方式で間引く）
+///
+/// 大きな表で全点の配列を作らないよう、上限+1点までだけ溜めながら走査する。
+/// 上限を超えた場合は有効な点の総数を数え終えてから、2回目の走査で区間ごとに間引きながら点を集める。
 pub fn build_series(
     t: &Table,
     rows: Option<&[usize]>,
@@ -161,8 +187,8 @@ pub fn build_series(
     y_cols
         .iter()
         .map(|&yc| {
-            let points: Vec<PlotPoint> = (0..len)
-                .filter_map(|i| {
+            let points = || {
+                (0..len).filter_map(move |i| {
                     let r = &t.rows[row_at(i)];
                     let x = match x_col {
                         Some(xc) => parse_num(&r[xc])?,
@@ -170,13 +196,22 @@ pub fn build_series(
                     };
                     Some(PlotPoint::new(x, parse_num(&r[yc])?))
                 })
-                .collect();
-            let source_len = points.len();
-            Series {
-                name: t.headers[yc].clone(),
-                points: decimate_min_max(points, max_points),
-                source_len,
-            }
+            };
+            // 上限+1点までは溜めながら数え、超えなければそのまま使う（1回の走査で済む）。
+            // 超えた場合だけ残りを数え終えてから、2回目の走査で区間ごとに間引く。
+            // 上限が2未満のときは間引かない（従来どおり）。
+            let mut iter = points();
+            let limit = if max_points < 2 { usize::MAX } else { max_points.saturating_add(1) };
+            let head: Vec<PlotPoint> = iter.by_ref().take(limit).collect();
+            let (points, source_len) = if head.len() < limit {
+                let n = head.len();
+                (head, n)
+            } else {
+                drop(head);
+                let n = limit + iter.count();
+                (decimate_stream(points(), n, max_points), n)
+            };
+            Series { name: t.headers[yc].clone(), points, source_len }
         })
         .collect()
 }
@@ -229,5 +264,54 @@ mod tests {
         assert!(out.iter().any(|p| p.y == 1000.0 && p.x == 123_457.0));
         assert!(out.iter().any(|p| p.y == -1000.0 && p.x == 777_779.0));
         assert!(out.windows(2).all(|w| w[0].x <= w[1].x));
+    }
+
+    /// 変更前の実装（全点を配列にしてから区間ごとに最小・最大を取る）。新実装との比較用。
+    fn reference_decimate(points: &[PlotPoint], max_points: usize) -> Vec<PlotPoint> {
+        if points.len() <= max_points || max_points < 2 {
+            return points.to_vec();
+        }
+        let size = points.len().div_ceil(max_points / 2);
+        let mut out = Vec::new();
+        for chunk in points.chunks(size) {
+            let (mut lo, mut hi) = (0, 0);
+            for (i, p) in chunk.iter().enumerate() {
+                if p.y < chunk[lo].y {
+                    lo = i;
+                }
+                if p.y > chunk[hi].y {
+                    hi = i;
+                }
+            }
+            out.push(chunk[lo.min(hi)]);
+            if lo != hi {
+                out.push(chunk[lo.max(hi)]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_series_matches_reference_with_missing_values() {
+        // 欠損（数値でないセル）が多く、有効な点だけが上限を少し超えるケース。同じ値の並びや末尾の端数区間も含む。
+        let rows: Vec<Vec<String>> = (0..5_003)
+            .map(|i| {
+                let y = if i % 3 == 0 { "-".to_owned() } else { ((i * 37) % 11).to_string() };
+                vec![(i * 2).to_string(), y]
+            })
+            .collect();
+        let t = Table { headers: vec!["x".into(), "y".into()], rows };
+        let shown: Vec<usize> = (0..t.rows.len()).rev().collect();
+        for (rows, x_col) in [(None, Some(0)), (Some(shown.as_slice()), None)] {
+            for max in [1, 2, 3, 100, 3_335, 3_336, 10_000] {
+                let s = &build_series(&t, rows, x_col, &[1], max)[0];
+                let all: Vec<PlotPoint> = build_series(&t, rows, x_col, &[1], usize::MAX)[0].points.clone();
+                assert_eq!(s.source_len, all.len());
+                let expect = reference_decimate(&all, max);
+                let got: Vec<(f64, f64)> = s.points.iter().map(|p| (p.x, p.y)).collect();
+                let exp: Vec<(f64, f64)> = expect.iter().map(|p| (p.x, p.y)).collect();
+                assert_eq!(got, exp, "max={max}");
+            }
+        }
     }
 }

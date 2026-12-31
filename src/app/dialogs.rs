@@ -11,6 +11,9 @@ use std::path::PathBuf;
 pub(super) enum PendingAction {
     /// 読み込み済みの別文書に切り替える。
     Replace(Box<Document>),
+    /// 区切り文字を `delimiter`（`None` は自動判定）にして `path` を読み込み直す。
+    /// 保存を選んだ場合は保存後の内容を読み込む。
+    Reload { path: PathBuf, delimiter: Option<u8> },
     /// アプリを終了する。
     Close,
 }
@@ -56,6 +59,10 @@ impl CsvApp {
         };
         match (dialog, choice) {
             (Dialog::Unsaved(a), Choice::Save) => self.request_save(false, Some(a)),
+            // 変更を捨てて読み込み直す。完了時に再び未保存確認が出ないようにする。
+            (Dialog::Unsaved(PendingAction::Reload { path, delimiter }), Choice::Discard) => {
+                self.start_load_with(path, delimiter, true)
+            }
             (Dialog::Unsaved(a), Choice::Discard) => self.perform(a),
             (Dialog::Unsaved(_), Choice::Cancel) => self.status = "操作をキャンセルしました".into(),
             (Dialog::LossyOverwrite { target, then }, Choice::Save) => self.save_to(target, then),
@@ -85,6 +92,7 @@ fn dialog_contents(ui: &mut egui::Ui, dialog: &Dialog, name: &str) -> Option<Cho
             ui.heading("未保存の変更があります");
             let what = match action {
                 PendingAction::Replace(_) => "別のファイルを開く前に",
+                PendingAction::Reload { .. } => "区切り文字を変えて読み込み直す前に",
                 PendingAction::Close => "終了する前に",
             };
             ui.label(format!("{what}「{name}」への変更を保存しますか？"));
