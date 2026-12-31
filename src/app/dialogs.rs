@@ -66,21 +66,9 @@ impl CsvApp {
             (Dialog::Unsaved(a), Choice::Discard) => self.perform(a),
             (Dialog::Unsaved(_), Choice::Cancel) => self.status = "操作をキャンセルしました".into(),
             (Dialog::LossyOverwrite { target, then }, Choice::Save) => self.save_to(target, then),
-            (Dialog::LossyOverwrite { then, .. }, Choice::Discard) => self.save_as_keeping_path(then),
+            // 保存先を尋ねる。原本を選び直した場合は request_save が再びこの確認を出す。
+            (Dialog::LossyOverwrite { then, .. }, Choice::Discard) => self.request_save(true, then),
             (Dialog::LossyOverwrite { .. }, Choice::Cancel) | (Dialog::Message { .. }, _) => {}
-        }
-    }
-
-    /// 「名前を付けて保存」を行う。キャンセル・失敗時は元の保存先パスを残す。
-    fn save_as_keeping_path(&mut self, then: Option<PendingAction>) {
-        let Some(doc) = &mut self.doc else { return };
-        // パスを外すと request_save が保存先を尋ねる経路に入る。
-        let original = doc.path.take();
-        self.request_save(true, then);
-        if let Some(doc) = &mut self.doc
-            && doc.path.is_none()
-        {
-            doc.path = original;
         }
     }
 }

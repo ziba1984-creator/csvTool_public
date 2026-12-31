@@ -178,7 +178,8 @@ impl CsvApp {
                 }
             },
         };
-        if doc.lossy && doc.path.as_ref() == Some(&target) {
+        // 別名保存で原本を選び直した場合や、相対・絶対など表記が違う場合も原本への上書きとみなす。
+        if doc.lossy && doc.path.as_deref().is_some_and(|p| same_file(p, &target)) {
             self.dialog = Some(Dialog::LossyOverwrite { target, then });
             return;
         }
@@ -224,5 +225,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_file;
+
+    #[test]
+    fn same_file_ignores_path_spelling() {
+        let dir = std::env::temp_dir().join(format!("csvtool-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("a.csv");
+        std::fs::write(&file, "x\n").unwrap();
+        let other = dir.join("b.csv");
+        std::fs::write(&other, "y\n").unwrap();
+
+        assert!(same_file(&file, &dir.join("sub").join("..").join("a.csv")));
+        #[cfg(windows)]
+        assert!(same_file(&file, &dir.join("A.CSV")));
+        assert!(!same_file(&file, &other));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

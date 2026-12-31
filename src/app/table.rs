@@ -16,6 +16,9 @@ pub(super) type ViewKey = (u64, String, Option<(usize, bool)>);
 pub(super) struct ViewCache {
     pub(super) key: ViewKey,
     pub(super) rows: Vec<usize>,
+    /// 直近に確認した（選択行, 表示に含まれるか）。`rows` を作り直すとキャッシュごと消える。
+    /// 再描画のたびに `rows` 全体を検索しないためのもの。
+    pub(super) selection_check: Option<(usize, bool)>,
 }
 
 impl CsvApp {
@@ -35,11 +38,28 @@ impl CsvApp {
         if self.selected_row.is_some_and(|r| !rows.contains(&r)) {
             self.selected_row = None;
         }
-        self.view_cache = Some(ViewCache { key, rows });
+        self.view_cache = Some(ViewCache { key, rows, selection_check: None });
     }
 
     /// 選択行があり、かつ現在の表示（絞り込み後）に含まれていれば、その行番号を返す。
+    /// 判定結果は表示キャッシュに記録し、選択か表示が変わるまで再利用する（毎フレームの呼び出し用）。
     pub(super) fn visible_selected_row(&mut self) -> Option<usize> {
+        self.ensure_view();
+        let r = self.selected_row?;
+        let view = self.view_cache.as_mut()?;
+        let visible = match view.selection_check {
+            Some((checked, visible)) if checked == r => visible,
+            _ => {
+                let visible = view.rows.contains(&r);
+                view.selection_check = Some((r, visible));
+                visible
+            }
+        };
+        visible.then_some(r)
+    }
+
+    /// [`Self::visible_selected_row`] と同じ判定を、記録を使わずに行う（削除など取り返しのつかない操作の直前用）。
+    pub(super) fn visible_selected_row_fresh(&mut self) -> Option<usize> {
         self.ensure_view();
         let r = self.selected_row?;
         self.view_cache.as_ref().is_some_and(|v| v.rows.contains(&r)).then_some(r)

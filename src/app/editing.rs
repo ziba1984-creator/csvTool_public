@@ -63,7 +63,7 @@ impl CsvApp {
     /// 選択行を削除する。絞り込みで非表示になっている行は削除しない。
     pub(super) fn delete_row(&mut self) {
         self.commit_editing();
-        let Some(at) = self.visible_selected_row() else {
+        let Some(at) = self.visible_selected_row_fresh() else {
             self.selected_row = None;
             return;
         };
