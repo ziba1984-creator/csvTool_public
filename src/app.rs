@@ -13,6 +13,7 @@
 //! | `status_bar.rs` | 下部ステータスバー |
 //! | `shortcuts.rs`  | キーボードショートカットとウィンドウを閉じる要求 |
 //! | `fonts.rs`      | 日本語フォントの設定 |
+//! | `tests.rs`      | 読み込み・再解析・保存の状態遷移のテスト |
 //!
 //! ファイル間で呼び合うメソッドや型は `pub(super)`（`app` モジュール内だけで公開）にしている。
 
@@ -26,14 +27,16 @@ mod status_bar;
 mod table;
 mod toolbar;
 
+#[cfg(test)]
+mod tests;
+
 use self::dialogs::Dialog;
+use self::file_ops::LoadRequest;
 use self::plot::{PlotCache, PlotSettings};
 use self::table::ViewCache;
-use crate::csv_io;
 use crate::document::Document;
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
 
 /// アプリ全体の状態。eframe から毎フレーム [`eframe::App::ui`] が呼ばれる。
 pub struct CsvApp {
@@ -41,11 +44,9 @@ pub struct CsvApp {
     ctx: egui::Context,
     /// 開いている文書。未オープンなら `None`。
     doc: Option<Document>,
-    /// 読み込み中のファイルと、結果を受け取るチャネル。
-    loading: Option<(PathBuf, Receiver<Result<csv_io::Loaded, String>>)>,
-    /// true なら読み込み完了時に未保存確認をせず置き換える（確認ダイアログで「保存しない」を選んだ後の再読み込み）。
-    load_discards_changes: bool,
-    /// 直近に読み込みに失敗したファイル。区切り文字を指定して読み込み直すときの対象にする。
+    /// 実行中の読み込み要求。
+    loading: Option<LoadRequest>,
+    /// 直近に読み込みに失敗したファイル。文書を開いていないとき、ツールバーの「読込区切り」の対象にする。
     failed_path: Option<PathBuf>,
     /// 表示中のモーダルダイアログ。表示中は他の操作を受け付けない。
     dialog: Option<Dialog>,
@@ -76,11 +77,19 @@ impl CsvApp {
     /// アプリを初期化する。`initial` が指定されていれば、そのファイルの読み込みを開始する。
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
         fonts::install_japanese_font(&cc.egui_ctx);
-        let mut app = Self {
-            ctx: cc.egui_ctx.clone(),
+        let mut app = Self::with_context(cc.egui_ctx.clone());
+        if let Some(p) = initial {
+            app.start_load(p);
+        }
+        app
+    }
+
+    /// 文書を開いていない初期状態を作る（フォント設定などの画面準備はしない）。
+    fn with_context(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
             doc: None,
             loading: None,
-            load_discards_changes: false,
             failed_path: None,
             dialog: None,
             allow_close: false,
@@ -94,11 +103,7 @@ impl CsvApp {
             plot: PlotSettings::default(),
             view_cache: None,
             plot_cache: None,
-        };
-        if let Some(p) = initial {
-            app.start_load(p);
         }
-        app
     }
 
     /// 開いている文書に未保存の変更があれば true。
