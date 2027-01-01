@@ -28,12 +28,59 @@ pub fn delimiter_label(d: u8) -> &'static str {
     }
 }
 
-/// 最初の改行が CRLF か LF かで判定する。改行がなければ Windows 標準の CRLF とする。
-pub(super) fn detect_line_ending(text: &str) -> LineEnding {
-    match text.find('\n') {
-        Some(i) if i > 0 && text.as_bytes()[i - 1] == b'\r' => LineEnding::Crlf,
-        Some(_) => LineEnding::Lf,
-        None => LineEnding::Crlf,
+/// [`scan`] の結果。
+pub(super) struct Scan {
+    /// 引用符の外にある最初の改行の種類。なければ Windows 標準の CRLF とする。
+    pub(super) line_ending: LineEnding,
+    /// 空行の数。`csv` クレートは空行を読み飛ばすため、表には残らない。
+    pub(super) blank_lines: usize,
+    /// 引用符が閉じられないままファイルが終わっていれば true。
+    pub(super) unclosed_quote: bool,
+}
+
+/// `csv` クレートの解析結果からは分からない書式を、同じ引用符・改行の規則で走査して調べる。
+pub(super) fn scan(text: &str, delimiter: u8) -> Scan {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        RecordStart,
+        FieldStart,
+        Unquoted,
+        Quoted,
+        /// 引用符内で `"` を読んだ直後（閉じ引用符か `""` の前半）。
+        QuoteInQuoted,
+    }
+    let bytes = text.as_bytes();
+    let mut state = State::RecordStart;
+    let mut line_ending = None;
+    let mut blank_lines = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        state = match (state, b) {
+            (State::Quoted, b'"') => State::QuoteInQuoted,
+            (State::Quoted, _) | (State::QuoteInQuoted, b'"') => State::Quoted,
+            (_, b'\r' | b'\n') => {
+                if b == b'\n' {
+                    line_ending.get_or_insert(LineEnding::Lf);
+                } else if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                    line_ending.get_or_insert(LineEnding::Crlf);
+                }
+                if state == State::RecordStart {
+                    blank_lines += 1;
+                }
+                State::RecordStart
+            }
+            _ if b == delimiter => State::FieldStart,
+            (State::RecordStart | State::FieldStart, b'"') => State::Quoted,
+            _ => State::Unquoted,
+        };
+    }
+    Scan {
+        line_ending: line_ending.unwrap_or(LineEnding::Crlf),
+        blank_lines,
+        unclosed_quote: state == State::Quoted,
     }
 }
 
@@ -111,6 +158,21 @@ mod tests {
     use crate::csv_io::parse::parse;
 
     #[test]
+    fn scan_ignores_line_breaks_inside_quotes() {
+        let s = scan("\"a\nb\",c\r\n\"x\n\ny \"\"q\"\"\",2\r\n", b',');
+        assert_eq!((s.line_ending, s.blank_lines, s.unclosed_quote), (LineEnding::Crlf, 0, false));
+        assert_eq!(scan("a,b", b',').line_ending, LineEnding::Crlf);
+    }
+
+    #[test]
+    fn scan_finds_blank_lines_and_unclosed_quotes() {
+        assert_eq!(scan("\nv\n1\n\n3\n", b',').blank_lines, 2);
+        assert_eq!(scan("v\r\n\r\n3\r\n", b',').blank_lines, 1);
+        assert!(scan("a,b\n\"1,2\n3,4\n", b',').unclosed_quote);
+        assert!(!scan("a,b\"\n1,2\n", b',').unclosed_quote, "途中の引用符はただの文字");
+    }
+
+    #[test]
     fn detects_tab_over_comma_in_values() {
         let text = "name\tnote\nA\tx, y, z\nB\tw\n";
         assert_eq!(detect_delimiter(text), b'\t');
@@ -120,7 +182,7 @@ mod tests {
     fn ignores_delimiters_inside_quotes() {
         let text = "ID;\"A,B,C\"\n1;\"10,20,30\"\n2;\"40,50,60\"\n";
         assert_eq!(detect_delimiter(text), b';');
-        assert_eq!(parse(text, b';').unwrap().col_count(), 2);
+        assert_eq!(parse(text, b';').unwrap().table.col_count(), 2);
 
         let multiline = "a;b\n\"x\ny,z\";2\n\"p\nq,r\";3\n";
         assert_eq!(detect_delimiter(multiline), b';');
@@ -130,7 +192,7 @@ mod tests {
     fn escaped_quotes_do_not_override_column_consistency() {
         let text = "ID,Description\n1,\"Monitor 24\"\";Black;LCD\"\n2,\"Monitor 27\"\";White;LCD\"\n";
         assert_eq!(detect_delimiter(text), b',');
-        let t = parse(text, b',').unwrap();
+        let t = parse(text, b',').unwrap().table;
         assert_eq!(t.col_count(), 2);
         assert_eq!(t.rows[0][1], "Monitor 24\";Black;LCD");
     }

@@ -28,6 +28,9 @@ impl TextEncoding {
     }
 }
 
+/// UTF-8 の BOM。
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
 /// [`decode`] の結果。
 pub(super) struct Decoded {
     pub(super) text: String,
@@ -41,26 +44,39 @@ pub(super) struct Decoded {
 /// - 先頭が BOM（EF BB BF）なら UTF-8 (BOM)。不正バイトがあれば置換して `lossy`
 /// - UTF-8 として正しければ UTF-8
 /// - それ以外は Shift_JIS とみなす（不正バイトがあれば置換して `lossy`）
-pub(super) fn decode(bytes: &[u8]) -> Decoded {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        let (text, lossy) = match std::str::from_utf8(rest) {
-            Ok(s) => (s.to_owned(), false),
-            Err(_) => (String::from_utf8_lossy(rest).into_owned(), true),
+///
+/// `known` は、このファイルの文字コードが分かっている場合（開いている文書の読み直し）に渡す。
+/// Shift_JIS のバイト列が UTF-8 としても正しいことがあるため、`known` が Shift_JIS なら先に試す。
+/// 不正バイトがあれば、外部で書き換えられた可能性があるので自動判定に戻る。
+pub(super) fn decode(mut bytes: Vec<u8>, known: Option<TextEncoding>) -> Decoded {
+    if bytes.starts_with(&BOM) {
+        bytes.drain(..BOM.len());
+        let (text, lossy) = match String::from_utf8(bytes) {
+            Ok(s) => (s, false),
+            Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
         };
         return Decoded { text, encoding: TextEncoding::Utf8Bom, lossy };
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Decoded { text: s.to_owned(), encoding: TextEncoding::Utf8, lossy: false },
-        Err(_) => {
-            let (text, lossy) = SHIFT_JIS.decode_without_bom_handling(bytes);
+    if known == Some(TextEncoding::ShiftJis)
+        && let Some(text) = SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)
+    {
+        return Decoded { text: text.into_owned(), encoding: TextEncoding::ShiftJis, lossy: false };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Decoded { text, encoding: TextEncoding::Utf8, lossy: false },
+        Err(e) => {
+            let (text, lossy) = SHIFT_JIS.decode_without_bom_handling(e.as_bytes());
             Decoded { text: text.into_owned(), encoding: TextEncoding::ShiftJis, lossy }
         }
     }
 }
 
-/// 文字列が Shift_JIS で表現できれば true。
+/// `encoding_rs` がエラーにせず、別の文字（`\`、`~`、`－`）に置き換えて Shift_JIS にする文字。
+const SJIS_SUBSTITUTED: [char; 3] = ['\u{A5}', '\u{203E}', '\u{2212}'];
+
+/// 文字列を Shift_JIS で元どおりに表現できれば true。
 fn sjis_can_encode(s: &str) -> bool {
-    !SHIFT_JIS.encode(s).2
+    !s.contains(SJIS_SUBSTITUTED) && !SHIFT_JIS.encode(s).2
 }
 
 /// 文字列を指定の文字コードのバイト列に変換する。
@@ -70,13 +86,13 @@ pub(super) fn encode(text: &str, encoding: TextEncoding) -> Result<Vec<u8>, char
         TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
         TextEncoding::Utf8Bom => {
             let mut out = Vec::with_capacity(text.len() + 3);
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(&BOM);
             out.extend_from_slice(text.as_bytes());
             Ok(out)
         }
         TextEncoding::ShiftJis => {
             let (bytes, _, had_errors) = SHIFT_JIS.encode(text);
-            if !had_errors {
+            if !had_errors && !text.contains(SJIS_SUBSTITUTED) {
                 return Ok(bytes.into_owned());
             }
             let mut buf = [0u8; 4];
@@ -118,7 +134,7 @@ mod tests {
     fn detects_shift_jis_and_roundtrips() {
         let src = "名前,値\r\n東京,1\r\n";
         let sjis = encode(src, TextEncoding::ShiftJis).unwrap();
-        let d = decode(&sjis);
+        let d = decode(sjis, None);
         assert_eq!(d.encoding, TextEncoding::ShiftJis);
         assert!(!d.lossy);
         assert_eq!(d.text, src);
@@ -127,14 +143,39 @@ mod tests {
     #[test]
     fn detects_bom() {
         let bytes = encode("a,b\r\n", TextEncoding::Utf8Bom).unwrap();
-        let d = decode(&bytes);
+        let d = decode(bytes, None);
         assert_eq!(d.encoding, TextEncoding::Utf8Bom);
         assert_eq!(d.text, "a,b\r\n");
     }
 
     #[test]
     fn flags_invalid_bytes_as_lossy() {
-        assert!(decode(&[0xEF, 0xBB, 0xBF, b'a', 0xFF]).lossy);
-        assert!(decode(&[b'a', b',', 0x82]).lossy);
+        assert!(decode(vec![0xEF, 0xBB, 0xBF, b'a', 0xFF], None).lossy);
+        assert!(decode(vec![b'a', b',', 0x82], None).lossy);
+    }
+
+    #[test]
+    fn known_shift_jis_is_not_mistaken_for_utf8() {
+        let bytes = encode("ﾂ｢", TextEncoding::ShiftJis).unwrap();
+        assert_eq!(decode(bytes.clone(), None).text, "¢");
+        let d = decode(bytes, Some(TextEncoding::ShiftJis));
+        assert_eq!((d.text.as_str(), d.encoding), ("ﾂ｢", TextEncoding::ShiftJis));
+        // 外部で別の文字コードに書き換えられていれば自動判定に戻る。
+        let d = decode("あ".as_bytes().to_vec(), Some(TextEncoding::ShiftJis));
+        assert_eq!((d.text.as_str(), d.encoding), ("あ", TextEncoding::Utf8));
+    }
+
+    /// 保存できると判定した文字は、すべて読み戻しても同じ文字になる。
+    #[test]
+    fn every_encodable_shift_jis_char_roundtrips() {
+        for ch in '\0'..=char::MAX {
+            if let Ok(bytes) = encode(ch.encode_utf8(&mut [0; 4]), TextEncoding::ShiftJis) {
+                let (text, _) = SHIFT_JIS.decode_without_bom_handling(&bytes);
+                assert!(text.chars().eq([ch]), "U+{:04X} -> {text}", ch as u32);
+            }
+        }
+        for ch in SJIS_SUBSTITUTED {
+            assert_eq!(encode(&ch.to_string(), TextEncoding::ShiftJis), Err(ch));
+        }
     }
 }

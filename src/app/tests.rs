@@ -109,7 +109,7 @@ fn edits_after_discard_are_reconfirmed_and_save_keeps_both() {
     app.resolve_dialog(d, Choice::Discard);
     let tx = hold(&mut app);
     app.add_row();
-    tx.send(csv_io::load(&a, Some(b','))).unwrap();
+    tx.send(csv_io::load(&a, Some(b','), None)).unwrap();
     app.poll_load();
     let d = take_dialog(&mut app);
     assert!(matches!(d, Dialog::Unsaved(PendingAction::Reparsed { delimiter: Some(b','), .. })));
@@ -134,7 +134,7 @@ fn reconfirm_cancel_keeps_edits_and_discard_applies_result() {
     app.reload_with_delimiter(Some(b','));
     let tx = hold(&mut app);
     app.add_row();
-    tx.send(csv_io::load(&a, Some(b','))).unwrap();
+    tx.send(csv_io::load(&a, Some(b','), None)).unwrap();
     app.poll_load();
     let d = take_dialog(&mut app);
     app.resolve_dialog(d, Choice::Cancel);
@@ -146,7 +146,7 @@ fn reconfirm_cancel_keeps_edits_and_discard_applies_result() {
     app.resolve_dialog(d, Choice::Cancel);
     app.start_reparse(Some(b','), None);
     let tx = hold(&mut app);
-    tx.send(csv_io::load(&a, Some(b','))).unwrap();
+    tx.send(csv_io::load(&a, Some(b','), None)).unwrap();
     app.poll_load();
     let d = take_dialog(&mut app);
     app.resolve_dialog(d, Choice::Discard);
@@ -166,7 +166,7 @@ fn encoding_change_after_discard_is_reconfirmed() {
     app.resolve_dialog(d, Choice::Discard);
     let tx = hold(&mut app);
     app.doc.as_mut().unwrap().encoding = TextEncoding::ShiftJis;
-    tx.send(csv_io::load(&a, Some(b','))).unwrap();
+    tx.send(csv_io::load(&a, Some(b','), None)).unwrap();
     app.poll_load();
     assert!(matches!(take_dialog(&mut app), Dialog::Unsaved(PendingAction::Reparsed { .. })));
 }
@@ -247,5 +247,134 @@ fn reload_after_save_as_reads_new_path() {
     app.add_row();
     app.request_save(false, None);
     assert_eq!(std::fs::read(&a).unwrap(), SEMI, "原本 A は変わらない");
-    assert_eq!(csv_io::load(&b, Some(b',')).unwrap().table.rows.len(), 3);
+    assert_eq!(csv_io::load(&b, Some(b','), None).unwrap().table.rows.len(), 3);
+}
+
+/// タイトルが変わらなければ再描画を要求しない（毎フレーム要求すると待機中も CPU を使い続ける）。
+#[test]
+fn unchanged_title_does_not_request_repaint() {
+    let mut app = app();
+    let ctx = app.ctx.clone();
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| app.update_title());
+        // 描画しないテストなので、debug ビルドの「未適用テクスチャ」検査に掛からないよう破棄する。
+        out.textures_delta.clear();
+        delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert_eq!(delay, std::time::Duration::MAX);
+}
+
+/// 空行の読み飛ばしや列の補完があったファイルは、確認するまで上書きしない。
+#[test]
+fn reshaped_file_is_confirmed_before_overwrite() {
+    let dir = TempDir::new("reshaped");
+    for (name, content) in [("blank.csv", "v\n1\n\n3\n"), ("ragged.csv", "title\na,b,c\n1,2,3\n")] {
+        let p = dir.file(name, content.as_bytes());
+        let mut app = app();
+        open(&mut app, &p);
+        app.request_save(false, None);
+        let d = take_dialog(&mut app);
+        assert!(matches!(&d, Dialog::LossyOverwrite { reasons, .. } if reasons.len() == 1));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
+
+        app.resolve_dialog(d, Choice::Save);
+        assert_ne!(std::fs::read_to_string(&p).unwrap(), content);
+        app.request_save(false, None);
+        assert!(app.dialog.is_none(), "一度保存すれば再確認しない");
+    }
+}
+
+/// 引用符が閉じられていないファイルは、開いた時点で警告する。
+#[test]
+fn unclosed_quote_is_warned_on_load() {
+    let dir = TempDir::new("unclosed");
+    let p = dir.file("a.csv", b"a,b\n\"1,2\n3,4\n");
+    let mut app = app();
+    app.start_load(p);
+    wait(&mut app);
+    assert!(matches!(take_dialog(&mut app), Dialog::Message { .. }));
+}
+
+/// 絞り込み中に追加した行は、絞り込みを解除して表示・選択する。
+#[test]
+fn added_row_is_visible_while_filtering() {
+    let dir = TempDir::new("add-filtered");
+    let a = dir.file("a.csv", b"name\nabc\nxyz\n");
+    let mut app = app();
+    open(&mut app, &a);
+    app.filter = "abc".into();
+    app.selected_row = Some(0);
+    app.add_row();
+    assert_eq!(app.visible_selected_row(), Some(1));
+}
+
+/// 空ファイルに行を追加しても、保存して開き直したときに内容が黙って失われない。
+#[test]
+fn empty_file_add_row_save_reopen_keeps_content() {
+    let dir = TempDir::new("empty-add");
+    let p = dir.file("empty.csv", b"");
+    let mut app = app();
+    open(&mut app, &p);
+    app.add_row();
+    assert_eq!(rows(&app), 0, "列のない表には行を追加しない");
+    assert!(!app.doc.as_ref().unwrap().is_dirty());
+    app.request_save(false, None);
+    let mut reopened = self::app();
+    open(&mut reopened, &p);
+    assert_eq!(rows(&reopened), rows(&app));
+    assert_eq!(std::fs::read(&p).unwrap(), b"");
+}
+
+/// R5-1: Shift_JIS で保存した内容は、読み直しても Shift_JIS のまま解釈する。
+/// 未保存確認からの保存（0）・再解析中の保存（1）・保存後の区切り変更（2）のどれでも同じ。
+#[test]
+fn reparse_after_save_keeps_written_encoding() {
+    let dir = TempDir::new("reparse-encoding");
+    for (i, cell) in ["ﾂ｢", "ascii"].into_iter().enumerate() {
+        for route in 0..3 {
+            let a = dir.file(&format!("{i}-{route}.csv"), b"a,b\n1,2\n");
+            let mut app = app();
+            open(&mut app, &a);
+            if route == 1 {
+                app.reload_with_delimiter(Some(b','));
+            }
+            let _tx = (route == 1).then(|| hold(&mut app));
+            app.begin_edit(0, 0);
+            app.editing.as_mut().unwrap().2 = cell.into();
+            app.commit_editing();
+            app.doc.as_mut().unwrap().encoding = TextEncoding::ShiftJis;
+            if route == 0 {
+                app.reload_with_delimiter(Some(b','));
+                let d = take_dialog(&mut app);
+                app.resolve_dialog(d, Choice::Save);
+            } else {
+                app.request_save(false, None);
+            }
+            if route == 2 {
+                app.reload_with_delimiter(Some(b','));
+            }
+            wait(&mut app);
+            assert!(app.dialog.is_none());
+            let doc = app.doc.as_ref().unwrap();
+            assert_eq!(doc.table.rows[0][0], cell, "route={route}");
+            assert_eq!((doc.encoding, doc.delimiter, doc.delimiter_manual), (TextEncoding::ShiftJis, b',', true));
+        }
+    }
+}
+
+/// R5-1: 「保存しない」で読み直すときは、画面で選んだだけの保存文字コードで解釈しない。
+#[test]
+fn discard_does_not_use_unsaved_encoding() {
+    let dir = TempDir::new("discard-unsaved-encoding");
+    let a = dir.file("a.csv", "a,b\n¢,2\n".as_bytes());
+    let mut app = app();
+    open(&mut app, &a);
+    app.doc.as_mut().unwrap().encoding = TextEncoding::ShiftJis;
+    app.reload_with_delimiter(Some(b','));
+    let d = take_dialog(&mut app);
+    app.resolve_dialog(d, Choice::Discard);
+    wait(&mut app);
+    let doc = app.doc.as_ref().unwrap();
+    assert_eq!((doc.table.rows[0][0].as_str(), doc.encoding), ("¢", TextEncoding::Utf8));
 }

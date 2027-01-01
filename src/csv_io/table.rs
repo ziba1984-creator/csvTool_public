@@ -46,6 +46,12 @@ impl Table {
         Ok(())
     }
 
+    /// 最も長い行より列が少ない行の数（見出し行を含む）。[`Table::normalize`] で補完される。
+    pub(super) fn short_line_count(&self) -> usize {
+        let width = self.width();
+        self.rows.iter().chain([&self.headers]).filter(|r| r.len() < width).count()
+    }
+
     /// 見出し・全データ行のうち最大の列数。
     fn width(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).max(self.headers.len())

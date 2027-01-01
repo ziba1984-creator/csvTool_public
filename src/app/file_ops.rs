@@ -61,23 +61,32 @@ fn reparse_needs_confirm(dirty: bool, consent: Option<DocState>, now: Option<Doc
 impl CsvApp {
     /// `path` を開く読み込みを別スレッドで開始する（区切り文字は自動判定）。完了すると再描画が要求される。
     pub(super) fn start_load(&mut self, path: PathBuf) {
-        self.spawn_load(path, None, LoadPurpose::Open);
+        self.spawn_load(path, None, None, LoadPurpose::Open);
     }
 
     /// 開いている文書を、区切り文字 `delimiter`（`None` は自動判定）で文書の現在の保存先から読み直す。
+    /// 文字コードは再判定せず、最後に読み込みまたは保存したときのものを使う。
     /// `discard_consent` は「保存しない」を選んだ時点の状態（[`LoadPurpose::Reparse`] 参照）。
     pub(super) fn start_reparse(&mut self, delimiter: Option<u8>, discard_consent: Option<DocState>) {
-        let Some(path) = self.doc.as_ref().and_then(|d| d.path.clone()) else { return };
-        self.spawn_load(path, delimiter, LoadPurpose::Reparse { delimiter, discard_consent });
+        let Some(doc) = &self.doc else { return };
+        let encoding = doc.saved_encoding();
+        let Some(path) = doc.path.clone() else { return };
+        self.spawn_load(path, delimiter, Some(encoding), LoadPurpose::Reparse { delimiter, discard_consent });
     }
 
     /// 読み込みスレッドを起動し、`loading` に要求を記録する（実行中の要求があれば置き換える）。
-    pub(super) fn spawn_load(&mut self, path: PathBuf, delimiter: Option<u8>, purpose: LoadPurpose) {
+    pub(super) fn spawn_load(
+        &mut self,
+        path: PathBuf,
+        delimiter: Option<u8>,
+        known_encoding: Option<TextEncoding>,
+        purpose: LoadPurpose,
+    ) {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         let p = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(csv_io::load(&p, delimiter));
+            let _ = tx.send(csv_io::load(&p, delimiter, known_encoding));
             ctx.request_repaint();
         });
         self.status = format!("読み込み中: {}", path.display());
@@ -102,7 +111,7 @@ impl CsvApp {
         self.commit_editing();
         if self.doc.is_none() {
             if let Some(path) = self.failed_path.clone() {
-                self.spawn_load(path, delimiter, LoadPurpose::Open);
+                self.spawn_load(path, delimiter, None, LoadPurpose::Open);
             }
             return;
         }
@@ -172,14 +181,25 @@ impl CsvApp {
     /// グラフの Y 軸には最初の数値列を自動で選ぶ。
     fn install(&mut self, doc: Document) {
         self.status = format!("読み込みました: {}", doc.display_name());
+        let changes = doc.changes.describe();
+        if !changes.is_empty() {
+            self.status = format!("{}（{}）", self.status, changes.join("、"));
+        }
+        let mut warnings = Vec::new();
         if doc.lossy {
-            self.dialog = Some(Dialog::Message {
-                title: "文字コードの警告".into(),
-                body: format!(
-                    "このファイルには {} として不正なバイト列が含まれていたため、一部を置換文字（�）で表示しています。\n保存すると元のバイト列は失われます。",
-                    doc.encoding.label()
-                ),
-            });
+            warnings.push(format!(
+                "このファイルには {} として不正なバイト列が含まれていたため、一部を置換文字（�）で表示しています。\n保存すると元のバイト列は失われます。",
+                doc.encoding.label()
+            ));
+        }
+        if doc.changes.unclosed_quote {
+            warnings.push(
+                "閉じられていない引用符（\"）があるため、それ以降の行が1つのセルにまとめられています。\n元のファイルを確認してください。"
+                    .into(),
+            );
+        }
+        if !warnings.is_empty() {
+            self.dialog = Some(Dialog::Message { title: "読み込み時の警告".into(), body: warnings.join("\n\n") });
         }
         self.plot.x_col = None;
         self.plot.y_cols = (0..doc.table.col_count())
@@ -237,7 +257,7 @@ impl CsvApp {
     }
 
     /// 保存を要求する。`save_as` が true か保存先が未定なら保存先を尋ねる。
-    /// 不正バイトを置換した文書を元ファイルへ上書きする場合は、先に確認ダイアログを出す。
+    /// 読み込み時に内容が変わった文書（不正バイトの置換、空行の読み飛ばしなど）を元ファイルへ上書きする場合は、先に確認ダイアログを出す。
     /// `then` は保存に成功した場合だけ実行する。
     pub(super) fn request_save(&mut self, save_as: bool, then: Option<PendingAction>) {
         self.commit_editing();
@@ -257,8 +277,12 @@ impl CsvApp {
             },
         };
         // 別名保存で原本を選び直した場合や、相対・絶対など表記が違う場合も原本への上書きとみなす。
-        if doc.lossy && doc.path.as_deref().is_some_and(|p| same_file(p, &target)) {
-            self.dialog = Some(Dialog::LossyOverwrite { target, then });
+        let mut reasons = doc.changes.describe();
+        if doc.lossy {
+            reasons.insert(0, "不正なバイト列を置換文字（�）に変換しました".into());
+        }
+        if !reasons.is_empty() && doc.path.as_deref().is_some_and(|p| same_file(p, &target)) {
+            self.dialog = Some(Dialog::LossyOverwrite { target, reasons, then });
             return;
         }
         self.save_to(target, then);

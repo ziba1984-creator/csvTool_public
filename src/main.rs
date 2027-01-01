@@ -10,7 +10,7 @@
 //! コマンドライン引数でファイルパスを渡すと、起動時にそのファイルを開く。
 
 // GUI アプリとしてビルドし、起動時にコンソールウィンドウを出さない。
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod csv_io;
@@ -19,7 +19,10 @@ mod document;
 
 /// ウィンドウを作成してアプリを起動する。
 fn main() -> eframe::Result {
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let initial = std::env::args_os().nth(1).map(|arg| {
+        // エラー画面などで対象を識別できるよう、相対パスは起動時に絶対パスへ直す（存在しなくてもよい）。
+        std::path::absolute(&arg).unwrap_or_else(|_| arg.into())
+    });
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])

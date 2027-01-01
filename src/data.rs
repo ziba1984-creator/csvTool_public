@@ -41,7 +41,8 @@ pub fn parse_num(s: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// カンマを含む数値文字列が、正しい3桁区切りか判定する（先頭グループは1〜3桁、以降は3桁ずつ）。
+/// カンマを含む数値文字列が、正しい3桁区切りか判定する（先頭グループは 0 で始まらない1〜3桁、以降は3桁ずつ）。
+/// "0,001" は小数点としてのカンマの可能性があるため受け付けない。
 fn has_valid_grouping(t: &str) -> bool {
     let body = t.strip_prefix(['+', '-']).unwrap_or(t);
     let (int, frac) = match body.split_once('.') {
@@ -54,7 +55,7 @@ fn has_valid_grouping(t: &str) -> bool {
     }
     let mut groups = int.split(',');
     let first = groups.next().unwrap_or("");
-    digits(first) && first.len() <= 3 && groups.all(|g| g.len() == 3 && digits(g))
+    digits(first) && first.len() <= 3 && !first.starts_with('0') && groups.all(|g| g.len() == 3 && digits(g))
 }
 
 /// `hay` が `needle_lower`（小文字化済み）を大文字小文字を区別せずに含むか判定する。
@@ -226,7 +227,7 @@ mod tests {
         assert_eq!(parse_num("-3e2"), Some(-300.0));
         assert_eq!(parse_num("1,000"), Some(1000.0));
         assert_eq!(parse_num("-1,234,567.25"), Some(-1_234_567.25));
-        for bad in ["1,23", "12,5", "1,2,3", "1,0000", ",100", "1,000.", "nan", "inf", "abc", ""] {
+        for bad in ["1,23", "12,5", "1,2,3", "1,0000", "0,001", "-012,345", ",100", "1,000.", "nan", "inf", "abc", ""] {
             assert_eq!(parse_num(bad), None, "{bad}");
         }
     }

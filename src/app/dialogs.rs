@@ -1,4 +1,4 @@
-//! モーダルダイアログ（未保存の確認、不正バイトを含むファイルの上書き確認、読み込みエラー、メッセージ）。
+//! モーダルダイアログ（未保存の確認、元の内容が失われる上書きの確認、読み込みエラー、メッセージ）。
 //!
 //! ダイアログ表示中は `CsvApp::dialog` が `Some` になり、ショートカットや読み込み完了処理は保留される。
 
@@ -27,9 +27,9 @@ pub(super) enum PendingAction {
 pub(super) enum Dialog {
     /// 未保存の変更がある状態で `PendingAction` を行おうとした。
     Unsaved(PendingAction),
-    /// 不正バイトを置換した文書を元ファイル `target` に上書きしようとした。
-    /// `then` は保存成功後に実行する操作。
-    LossyOverwrite { target: PathBuf, then: Option<PendingAction> },
+    /// 読み込み時に内容が変わった文書を元ファイル `target` に上書きしようとした。
+    /// `reasons` は変わった内容の説明、`then` は保存成功後に実行する操作。
+    LossyOverwrite { target: PathBuf, reasons: Vec<String>, then: Option<PendingAction> },
     /// `path` の読み込みに失敗した。`reparse` なら開いている文書の再解析だった。
     /// `retry` なら区切り文字を指定して再試行するボタンを出す。
     LoadFailed { path: PathBuf, message: String, reparse: bool, retry: bool },
@@ -84,13 +84,15 @@ impl CsvApp {
             }
             (Dialog::Unsaved(a), Choice::Discard) => self.perform(a),
             (Dialog::Unsaved(_), _) => self.status = "操作をキャンセルしました".into(),
-            (Dialog::LossyOverwrite { target, then }, Choice::Save) => self.save_to(target, then),
+            (Dialog::LossyOverwrite { target, then, .. }, Choice::Save) => self.save_to(target, then),
             // 保存先を尋ねる。原本を選び直した場合は request_save が再びこの確認を出す。
             (Dialog::LossyOverwrite { then, .. }, Choice::Discard) => self.request_save(true, then),
             // 開いている文書の再解析なら再解析として（完了時に必要なら未保存確認）、
             // 別ファイルなら通常の「開く」として再試行する。
             (Dialog::LoadFailed { reparse: true, .. }, Choice::Retry(d)) => self.start_reparse(Some(d), None),
-            (Dialog::LoadFailed { path, .. }, Choice::Retry(d)) => self.spawn_load(path, Some(d), LoadPurpose::Open),
+            (Dialog::LoadFailed { path, .. }, Choice::Retry(d)) => {
+                self.spawn_load(path, Some(d), None, LoadPurpose::Open)
+            }
             (Dialog::LossyOverwrite { .. } | Dialog::LoadFailed { .. } | Dialog::Message { .. }, _) => {}
         }
     }
@@ -111,9 +113,13 @@ fn dialog_contents(ui: &mut egui::Ui, dialog: &Dialog, name: &str) -> Option<Cho
             ui.add_space(8.0);
             three_buttons(ui, "保存", "保存しない")
         }
-        Dialog::LossyOverwrite { .. } => {
+        Dialog::LossyOverwrite { reasons, .. } => {
             ui.heading("元ファイルを上書きしますか？");
-            ui.label("読み込み時に不正なバイト列を置換文字（�）へ変換しています。上書きすると元のバイト列は失われます。別名で保存することもできます。");
+            ui.label("読み込み時に、次のように内容が変わっています。");
+            for reason in reasons {
+                ui.label(format!("・{reason}"));
+            }
+            ui.label("上書きすると元の内容は失われます。別名で保存することもできます。");
             ui.add_space(8.0);
             three_buttons(ui, "上書き保存", "名前を付けて保存")
         }

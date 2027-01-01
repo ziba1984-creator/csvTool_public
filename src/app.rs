@@ -12,7 +12,7 @@
 //! | `plot.rs`       | グラフパネル |
 //! | `status_bar.rs` | 下部ステータスバー |
 //! | `shortcuts.rs`  | キーボードショートカットとウィンドウを閉じる要求 |
-//! | `fonts.rs`      | 日本語フォントの設定 |
+//! | `fonts.rs`      | Windows 向け日本語フォントの設定 |
 //! | `tests.rs`      | 読み込み・再解析・保存の状態遷移のテスト |
 //!
 //! ファイル間で呼び合うメソッドや型は `pub(super)`（`app` モジュール内だけで公開）にしている。
@@ -20,6 +20,7 @@
 mod dialogs;
 mod editing;
 mod file_ops;
+#[cfg(windows)]
 mod fonts;
 mod plot;
 mod shortcuts;
@@ -71,11 +72,14 @@ pub struct CsvApp {
     view_cache: Option<ViewCache>,
     /// グラフ用に変換・間引き済みの系列。条件が変わるまで使い回す。
     plot_cache: Option<PlotCache>,
+    /// 最後にウィンドウへ設定したタイトル。
+    title: String,
 }
 
 impl CsvApp {
     /// アプリを初期化する。`initial` が指定されていれば、そのファイルの読み込みを開始する。
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        #[cfg(windows)]
         fonts::install_japanese_font(&cc.egui_ctx);
         let mut app = Self::with_context(cc.egui_ctx.clone());
         if let Some(p) = initial {
@@ -103,6 +107,7 @@ impl CsvApp {
             plot: PlotSettings::default(),
             view_cache: None,
             plot_cache: None,
+            title: String::new(),
         }
     }
 
@@ -112,12 +117,16 @@ impl CsvApp {
     }
 
     /// ウィンドウタイトルを「*ファイル名 - CSV Tool」形式で更新する（* は未保存）。
-    fn update_title(&self) {
+    /// コマンド送信は再描画を要求するため、変化したときだけ送る（毎フレーム送ると再描画が止まらない）。
+    fn update_title(&mut self) {
         let title = match &self.doc {
             Some(d) => format!("{}{} - CSV Tool", if d.is_dirty() { "*" } else { "" }, d.display_name()),
             None => "CSV Tool".into(),
         };
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.title {
+            self.title.clone_from(&title);
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 }
 

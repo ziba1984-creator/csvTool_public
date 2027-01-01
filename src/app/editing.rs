@@ -50,14 +50,24 @@ impl CsvApp {
     }
 
     /// 選択行の直後（未選択なら末尾）に空行を追加する。
+    /// 空行は絞り込みに一致せず見えなくなるため、絞り込みは解除する。
     /// 選択行が古く範囲外を指していても、挿入位置は行数で丸める。
+    /// 列のない表（空ファイル）では、保存できない行を作らないよう追加しない。
     pub(super) fn add_row(&mut self) {
         self.commit_editing();
         let Some(doc) = &mut self.doc else { return };
+        if doc.table.col_count() == 0 {
+            self.status = "列のない表には行を追加できません".into();
+            return;
+        }
         let len = doc.table.rows.len();
         let at = self.selected_row.map_or(len, |r| (r + 1).min(len));
         let row = vec![String::new(); doc.table.col_count()];
         self.selected_row = doc.push(Edit::InsertRow { at, row });
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.status = "追加した行を表示するため、フィルタを解除しました".into();
+        }
     }
 
     /// 選択行を削除する。絞り込みで非表示になっている行は削除しない。

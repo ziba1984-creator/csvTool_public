@@ -4,7 +4,7 @@
 //! [`Document::undo`] / [`Document::redo`] で履歴を移動する。
 //! 未保存かどうかは「保存時点の履歴の深さ」と比較して判定する。
 
-use crate::csv_io::{self, LineEnding, Table, TextEncoding};
+use crate::csv_io::{self, LineEnding, LoadChanges, Table, TextEncoding};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -48,9 +48,11 @@ pub struct Document {
     pub line_ending: LineEnding,
     /// 読み込み時に不正なバイト列を置換文字へ変換したか。保存すると false に戻る。
     pub lossy: bool,
+    /// 読み込み時に元のファイルから変わった内容。保存すると「変化なし」に戻る。
+    pub changes: LoadChanges,
     /// 内容が変わるたびに増える番号。表示やグラフのキャッシュ更新判定に使う。
     pub generation: u64,
-    /// 最後に保存した時点の文字コード（未保存判定用）。
+    /// ディスク上のファイルの文字コード（未保存判定と、読み直すときの解釈に使う）。
     saved_encoding: TextEncoding,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
@@ -72,6 +74,7 @@ impl Document {
             delimiter_manual: l.delimiter_manual,
             line_ending: l.line_ending,
             lossy: l.lossy,
+            changes: l.changes,
             undo: VecDeque::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -90,6 +93,12 @@ impl Document {
         self.saved_depth = Some(self.undo.len());
         self.saved_encoding = self.encoding;
         self.lossy = false;
+        self.changes = LoadChanges::default();
+    }
+
+    /// ディスク上のファイルの文字コード。画面で選んだだけの未保存の変更は含まない。
+    pub fn saved_encoding(&self) -> TextEncoding {
+        self.saved_encoding
     }
 
     /// 元に戻せる編集があるか。
@@ -197,6 +206,7 @@ mod tests {
             delimiter_manual: false,
             line_ending: LineEnding::Crlf,
             lossy: false,
+            changes: LoadChanges::default(),
         };
         Document::from_loaded(PathBuf::from("t.csv"), loaded)
     }

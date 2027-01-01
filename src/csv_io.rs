@@ -18,6 +18,7 @@ mod table;
 
 pub use encoding::TextEncoding;
 pub use format::{DELIMITERS, LineEnding, delimiter_label};
+pub use parse::LoadChanges;
 pub use save::save;
 pub use table::Table;
 
@@ -33,21 +34,25 @@ pub struct Loaded {
     pub line_ending: LineEnding,
     /// 不正なバイト列を置換文字（U+FFFD）に置き換えて読み込んだ場合は true。
     pub lossy: bool,
+    /// 空行や列数のばらつきなど、読み込みで元のファイルから変わった内容。
+    pub changes: LoadChanges,
 }
 
 /// ファイルを読み込み、文字コード・改行コードを自動判定して表に変換する。
 /// 区切り文字は `delimiter` が `Some` ならそれを使い、`None` なら自動判定する。
+/// `known_encoding` は、文字コードが分かっているファイルを読み直すときに渡す（`None` は自動判定）。
 /// 別スレッドから呼ばれる。エラーは画面表示用の日本語メッセージで返す。
-pub fn load(path: &Path, delimiter: Option<u8>) -> Result<Loaded, String> {
+pub fn load(
+    path: &Path,
+    delimiter: Option<u8>,
+    known_encoding: Option<TextEncoding>,
+) -> Result<Loaded, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("読み込み失敗: {e}"))?;
-    let encoding::Decoded { text, encoding, lossy } = encoding::decode(&bytes);
-    // 大きなファイルでメモリを二重に持たないよう、元のバイト列はすぐ解放する。
-    drop(bytes);
+    let encoding::Decoded { text, encoding, lossy } = encoding::decode(bytes, known_encoding);
     let delimiter_manual = delimiter.is_some();
     let delimiter = delimiter.unwrap_or_else(|| format::detect_delimiter(&text));
-    let line_ending = format::detect_line_ending(&text);
-    let table = parse::parse(&text, delimiter)?;
-    Ok(Loaded { table, encoding, delimiter, delimiter_manual, line_ending, lossy })
+    let parse::Parsed { table, line_ending, changes } = parse::parse(&text, delimiter)?;
+    Ok(Loaded { table, encoding, delimiter, delimiter_manual, line_ending, lossy, changes })
 }
 
 /// テスト用の補助関数。
